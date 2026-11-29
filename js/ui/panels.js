@@ -13,31 +13,58 @@ export function refreshKeyBtn() {
   document.getElementById("keyBtnText").textContent = has ? "API Key 已设置" : "API Key 未设置";
 }
 
-// 查询账户余额并渲染到弹窗内
+function renderAccountAssets(money, coins) {
+  document.getElementById("accountMoney").textContent = money;
+  document.getElementById("accountCoins").textContent = coins;
+}
+
+// 查询账户余额，并同步渲染顶栏与 API Key 弹窗
 async function fetchBalance() {
   const box = document.getElementById("balanceInfo");
-  const k = document.getElementById("apiKey").value.trim();
-  if (!k) { box.style.display = "none"; return; }
+  const assets = document.getElementById("accountAssets");
+  const refreshBtn = document.getElementById("accountRefreshBtn");
+  const inputKey = document.getElementById("apiKey").value.trim();
+  let savedKey = "";
+  try { savedKey = localStorage.getItem(LS.key) || ""; } catch (e) { /* 无本地存储权限时仅使用输入框中的 Key */ }
+  const k = inputKey || savedKey;
+  if (!k) {
+    box.style.display = "none";
+    renderAccountAssets("--", "--");
+    assets.title = "请先设置 API Key";
+    refreshBtn.disabled = true;
+    return;
+  }
+  renderAccountAssets("查询中", "查询中");
+  assets.title = "正在查询账户资产";
+  refreshBtn.disabled = true;
   box.style.display = "";
   box.innerHTML = "💰 正在查询账户余额…";
   try {
     const d = await getAccountStatus(k);
+    renderAccountAssets((d.remainMoney ?? "-") + (d.currency ? " " + d.currency : ""), d.remainCoins ?? "-");
+    assets.title = "点击查看账户设置";
     const typeMap = { NORMAL: "消费级-会员", SHARED: "企业级-共享", EXCLUSIVE: "企业级-独占" };
     box.innerHTML = "💰 <b>钱包余额：" + esc(d.remainMoney ?? "-") + " " + esc(d.currency || "") + "</b>" +
       "　🪙 RH币：" + esc(d.remainCoins ?? "-") +
       "　⏱ 运行中任务：" + esc(d.currentTaskCounts ?? "0") +
       "　🏷 类型：" + esc(typeMap[d.apiType] || d.apiType || "-");
   } catch (e) {
+    renderAccountAssets("--", "--");
+    assets.title = "账户资产查询失败：" + e.message;
     box.innerHTML = "💰 余额查询失败：" + esc(e.message);
+  } finally {
+    refreshBtn.disabled = false;
   }
 }
 
 function initSettings() {
   const keyModal = document.getElementById("keyModal");
   const keyBtn = document.getElementById("keyBtn");
+  const accountAssets = document.getElementById("accountAssets");
+  const accountRefreshBtn = document.getElementById("accountRefreshBtn");
   const apiKeyInput = document.getElementById("apiKey");
   const siteInput = document.getElementById("site");
-  if (!keyBtn || !keyModal || !apiKeyInput || !siteInput) return;  // 页面文件不完整时不绑定，避免点击后静默报错
+  if (!keyBtn || !keyModal || !accountAssets || !accountRefreshBtn || !apiKeyInput || !siteInput) return;  // 页面文件不完整时不绑定，避免点击后静默报错
   keyBtn.onclick = () => {
     try {
       apiKeyInput.value = localStorage.getItem(LS.key) || "";
@@ -48,6 +75,8 @@ function initSettings() {
     keyModal.classList.add("show");
     fetchBalance();
   };
+  accountAssets.onclick = () => keyBtn.click();
+  accountRefreshBtn.onclick = () => fetchBalance();
   document.getElementById("saveKeyBtn").onclick = () => {
     const k = apiKeyInput.value.trim();
     try {
@@ -59,13 +88,16 @@ function initSettings() {
     }
     keyModal.classList.remove("show");
     refreshKeyBtn();
+    fetchBalance();
   };
   document.getElementById("clearKeyBtn").onclick = () => {
     try { localStorage.removeItem(LS.key); } catch (e) {}
     apiKeyInput.value = "";
     refreshKeyBtn();
     keyModal.classList.remove("show");
+    fetchBalance();
   };
+  fetchBalance();
 }
 
 // ================= 工具封面选择（保存工具后写入 tools 目录） =================

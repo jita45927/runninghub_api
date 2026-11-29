@@ -87,6 +87,24 @@ body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; background: va
 .key-btn.ghost:hover { color: var(--text); border-color: var(--accent); }
 .key-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--red); }
 .key-dot.ok { background: var(--green); }
+.account-assets {
+  display: flex; align-items: stretch; flex-shrink: 0; overflow: hidden;
+  background: var(--panel2); border: 1px solid var(--border); border-radius: 8px;
+}
+.account-assets-info {
+  display: flex; align-items: center; gap: 10px; padding: 8px 12px;
+  background: transparent; border: 0; color: var(--muted); font-family: inherit;
+  font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.account-assets-info:hover { color: var(--text); }
+.account-assets-info b { color: var(--text); font-weight: 600; }
+.asset-divider { width: 1px; height: 14px; background: var(--border); }
+.account-refresh {
+  padding: 0 10px; background: transparent; border: 0; border-left: 1px solid var(--border);
+  color: var(--accent); font-family: inherit; font-size: 12px; cursor: pointer;
+}
+.account-refresh:hover { background: #5b8cff14; }
+.account-refresh:disabled { color: var(--muted); cursor: wait; opacity: .65; }
 /* 顶栏工具搜索：位于「工具首页」按钮左侧 */
 .top-search { position: relative; display: flex; align-items: center; }
 .top-search-icon {
@@ -107,6 +125,11 @@ body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; background: va
   font-size: 11px; cursor: pointer; padding: 0;
 }
 .top-search-clear:hover { color: var(--text); background: #5b8cff26; }
+@media (max-width: 1100px) {
+  .top-search input, .top-search input:focus { width: 96px; }
+  .account-assets-info { gap: 6px; padding: 8px; }
+  .account-refresh { padding: 0 8px; }
+}
 
 /* ===== 主体布局 ===== */
 .layout { flex: 1; display: flex; overflow: hidden; }
