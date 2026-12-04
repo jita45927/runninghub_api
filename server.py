@@ -5,7 +5,7 @@
 #   /pick-download-dir  → 弹系统 FolderBrowserDialog 让用户选下载目录，写回 appinfo.txt 第二行
 #   /downloads/<文件名> → 只读提供下载目录中的结果文件（支持 Range，供结果区本地预览）
 #   /show-window        → 第二个启动的进程请求打开/置前已有主窗口
-import http.server, os, sys, json, locale, subprocess, shlex, uuid, re, urllib.request, threading, webbrowser, time
+import http.server, os, sys, json, locale, subprocess, shlex, uuid, re, urllib.request, urllib.error, threading, webbrowser, time
 import hmac, ipaddress, socket, html, hashlib, shutil, zipfile, tempfile, datetime
 from urllib.parse import urlparse, parse_qs, unquote, quote
 from io import BytesIO
@@ -81,6 +81,19 @@ ANNOUNCEMENT_CACHE_TTL = 300  # 5 分钟内存缓存，避免多个页面重复�
 _ANN_LOCK = threading.Lock()
 _ANN_FETCH_LOCK = threading.Lock()  # 缓存未命中时只允许一个请求外呼，避免并发重复拉取
 _ANN_CACHE = {"ts": 0.0, "payload": None}
+
+# ===== 智能助手 =====
+# 会话仅保存在本机数据目录；API Key 也只保存在本机，不进入代码仓库。
+ASSISTANT_DIR = os.path.join(DATA_DIR, "assistant")
+ASSISTANT_CONVERSATIONS_DIR = os.path.join(ASSISTANT_DIR, "conversations")
+ASSISTANT_CONFIG_FILE = os.path.join(ASSISTANT_DIR, "config.json")
+ASSISTANT_DEFAULT_BASE_URL = "https://llm.runninghub.cn/v1"
+ASSISTANT_DEFAULT_MODEL = "deepseek/deepseek-v4.1-flash"
+ASSISTANT_MAX_MESSAGES = 200
+ASSISTANT_MAX_CONTENT = 20000
+ASSISTANT_MAX_CONTEXT_TOOLS = 100
+_ASSISTANT_LOCK = threading.RLock()
+_ASSISTANT_ID_RE = re.compile(r"^[a-z0-9-]{1,64}$")
 
 UPDATE_DIR = os.path.join(DATA_DIR, "update")
 UPDATE_FILE_NAME = "RunningHubToolbox-update.exe"
@@ -266,6 +279,320 @@ def _find_tool_file(name):
         if os.path.isfile(p):
             return p
     return None
+
+# ================= 智能助手：本机配置、会话存储、模型调用 =================
+def _assistant_now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+
+def _assistant_atomic_write(path, payload):
+    """先写临时文件再替换，避免断电/并发时留下半个 JSON。"""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".assistant-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        temporary = None
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+def _assistant_read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+def _assistant_config():
+    raw = _assistant_read_json(ASSISTANT_CONFIG_FILE, {})
+    if not isinstance(raw, dict):
+        raw = {}
+    return {
+        "base_url": str(raw.get("base_url") or "").strip() or ASSISTANT_DEFAULT_BASE_URL,
+        "model": str(raw.get("model") or "").strip() or ASSISTANT_DEFAULT_MODEL,
+        "api_key": str(raw.get("api_key") or "").strip(),
+    }
+
+def _assistant_public_config():
+    cfg = _assistant_config()
+    return {
+        "ok": True,
+        "base_url": cfg["base_url"],
+        "model": cfg["model"],
+        "has_key": bool(cfg["api_key"]),
+    }
+
+def _assistant_update_config(payload):
+    with _ASSISTANT_LOCK:
+        raw = _assistant_read_json(ASSISTANT_CONFIG_FILE, {})
+        if not isinstance(raw, dict):
+            raw = {}
+        if "base_url" in payload:
+            base_url = str(payload.get("base_url") or "").strip()
+            if not re.match(r"^https?://", base_url, re.I):
+                raise ValueError("接口地址必须以 http:// 或 https:// 开头")
+            raw["base_url"] = base_url[:500]
+        if "model" in payload:
+            model = str(payload.get("model") or "").strip()
+            if not model:
+                raise ValueError("模型名称不能为空")
+            raw["model"] = model[:200]
+        if payload.get("clear_key"):
+            raw["api_key"] = ""
+        elif "api_key" in payload:
+            key = str(payload.get("api_key") or "").strip()
+            if key:
+                raw["api_key"] = key[:500]
+        _assistant_atomic_write(ASSISTANT_CONFIG_FILE, raw)
+    return _assistant_public_config()
+
+def _assistant_index_path():
+    return os.path.join(ASSISTANT_CONVERSATIONS_DIR, "index.json")
+
+def _assistant_conversation_path(conversation_id):
+    if not _ASSISTANT_ID_RE.fullmatch(conversation_id or ""):
+        return None
+    return os.path.join(ASSISTANT_CONVERSATIONS_DIR, conversation_id + ".json")
+
+def _assistant_conversation_entry(conversation):
+    return {
+        "id": conversation["id"],
+        "title": conversation.get("title") or "新对话",
+        "created_at": conversation.get("created_at") or "",
+        "updated_at": conversation.get("updated_at") or "",
+        "count": len(conversation.get("messages") or []),
+    }
+
+def _assistant_update_index(conversation):
+    raw = _assistant_read_json(_assistant_index_path(), [])
+    entries = raw if isinstance(raw, list) else []
+    entries = [
+        item for item in entries
+        if isinstance(item, dict) and item.get("id") != conversation["id"]
+    ]
+    entries.append(_assistant_conversation_entry(conversation))
+    entries.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+    _assistant_atomic_write(_assistant_index_path(), entries)
+
+def _assistant_create_conversation(title=""):
+    now = _assistant_now()
+    conversation = {
+        "id": "%d-%s" % (int(time.time() * 1000), uuid.uuid4().hex[:6]),
+        "title": " ".join(str(title or "").split())[:40] or "新对话",
+        "created_at": now,
+        "updated_at": now,
+        "messages": [],
+    }
+    with _ASSISTANT_LOCK:
+        os.makedirs(ASSISTANT_CONVERSATIONS_DIR, exist_ok=True)
+        path = _assistant_conversation_path(conversation["id"])
+        _assistant_atomic_write(path, conversation)
+        _assistant_update_index(conversation)
+    return conversation
+
+def _assistant_list_conversations():
+    with _ASSISTANT_LOCK:
+        raw = _assistant_read_json(_assistant_index_path(), [])
+        entries = raw if isinstance(raw, list) else []
+        alive = []
+        for item in entries:
+            if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+                continue
+            path = _assistant_conversation_path(item["id"])
+            if path and os.path.isfile(path):
+                alive.append(item)
+        if not alive and os.path.isdir(ASSISTANT_CONVERSATIONS_DIR):
+            for filename in os.listdir(ASSISTANT_CONVERSATIONS_DIR):
+                if not filename.endswith(".json") or filename == "index.json":
+                    continue
+                payload = _assistant_read_json(os.path.join(ASSISTANT_CONVERSATIONS_DIR, filename))
+                if isinstance(payload, dict) and payload.get("id") == filename[:-5]:
+                    alive.append(_assistant_conversation_entry(payload))
+            alive.sort(key=lambda item: str(item.get("updated_at") or ""), reverse=True)
+        return alive
+
+def _assistant_get_conversation(conversation_id):
+    path = _assistant_conversation_path(conversation_id)
+    if not path:
+        return None
+    with _ASSISTANT_LOCK:
+        payload = _assistant_read_json(path)
+    if not isinstance(payload, dict) or payload.get("id") != conversation_id:
+        return None
+    if not isinstance(payload.get("messages"), list):
+        payload["messages"] = []
+    return payload
+
+def _assistant_save_conversation(conversation):
+    conversation["updated_at"] = _assistant_now()
+    with _ASSISTANT_LOCK:
+        path = _assistant_conversation_path(conversation["id"])
+        if not path:
+            raise ValueError("无效的会话 ID")
+        _assistant_atomic_write(path, conversation)
+        _assistant_update_index(conversation)
+
+def _assistant_append_message(conversation_id, role, content):
+    if role not in ("user", "assistant"):
+        raise ValueError("无效的消息角色")
+    text = str(content or "").strip()
+    if not text:
+        return _assistant_get_conversation(conversation_id)
+    text = text[:ASSISTANT_MAX_CONTENT]
+    with _ASSISTANT_LOCK:
+        conversation = _assistant_get_conversation(conversation_id)
+        if conversation is None:
+            raise LookupError("会话不存在")
+        messages = conversation.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+        messages.append({
+            "id": "m-" + uuid.uuid4().hex[:12],
+            "role": role,
+            "content": text,
+            "created_at": _assistant_now(),
+        })
+        conversation["messages"] = messages[-ASSISTANT_MAX_MESSAGES:]
+        if role == "user" and conversation.get("title") in ("", "新对话"):
+            conversation["title"] = " ".join(text.split())[:40] or "新对话"
+        _assistant_save_conversation(conversation)
+        return conversation
+
+def _assistant_delete_conversation(conversation_id):
+    path = _assistant_conversation_path(conversation_id)
+    if not path:
+        return False
+    with _ASSISTANT_LOCK:
+        existed = os.path.isfile(path)
+        if existed:
+            try:
+                os.unlink(path)
+            except OSError:
+                return False
+        raw = _assistant_read_json(_assistant_index_path(), [])
+        entries = raw if isinstance(raw, list) else []
+        entries = [item for item in entries if not (isinstance(item, dict) and item.get("id") == conversation_id)]
+        _assistant_atomic_write(_assistant_index_path(), entries)
+    return existed
+
+def _assistant_clear_conversations():
+    count = 0
+    with _ASSISTANT_LOCK:
+        if os.path.isdir(ASSISTANT_CONVERSATIONS_DIR):
+            for filename in os.listdir(ASSISTANT_CONVERSATIONS_DIR):
+                if filename.endswith(".json") and filename != "index.json":
+                    try:
+                        os.unlink(os.path.join(ASSISTANT_CONVERSATIONS_DIR, filename))
+                        count += 1
+                    except OSError:
+                        pass
+        _assistant_atomic_write(_assistant_index_path(), [])
+    return count
+
+def _assistant_chat_url(base_url):
+    base = str(base_url or "").strip().rstrip("/")
+    if not base:
+        raise ValueError("未配置大模型接口地址")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+def _assistant_llm_error(status, detail):
+    message = ""
+    try:
+        payload = json.loads(detail)
+        error = payload.get("error") if isinstance(payload, dict) else None
+        if isinstance(error, dict):
+            message = str(error.get("message") or "")
+        elif isinstance(error, str):
+            message = error
+    except (ValueError, TypeError):
+        pass
+    if status in (401, 403):
+        return "大模型 API Key 无效或无权访问当前模型，请在助手设置中检查"
+    if status == 404:
+        return "接口地址或模型名称不正确（HTTP 404），请在助手设置中检查"
+    if status == 429:
+        return "大模型请求被限流，请稍后重试"
+    return "大模型接口返回 HTTP %s：%s" % (status, message or str(detail)[:200])
+
+def _assistant_clip(value, limit):
+    return " ".join(str(value or "").split())[:limit]
+
+def _assistant_system_prompt(context):
+    lines = [
+        "你是“RunningHub AI 设计师工具箱”的内置智能助手。",
+        "你的职责：用简体中文帮助用户理解和使用这个工具箱，推荐合适的工具，解释参数，协助写提示词和排查常见问题。",
+        "",
+        "规则：",
+        "1. 回答简洁、直接、可执行，不要长篇空话。",
+        "2. 推荐工具时，只能推荐下面“工具清单”里真实存在的工具，并说明推荐理由；不要编造工具名。",
+        "3. 你不能直接提交生成任务、不能读取用户本机文件，也不能替用户点击按钮；需要生成时，引导用户打开对应工具。",
+        "4. 不要索要、复述或输出任何 API Key。",
+        "5. 如果信息不足，先问一个最关键的问题。",
+    ]
+    if not isinstance(context, dict):
+        return "\n".join(lines)
+    active = context.get("activeTool")
+    if isinstance(active, dict) and _assistant_clip(active.get("name"), 80):
+        lines.extend(["", "当前打开的工具："])
+        lines.append("- 名称：%s" % _assistant_clip(active.get("name"), 80))
+        tags = active.get("tags")
+        if isinstance(tags, list) and tags:
+            lines.append("- 标签：%s" % "、".join(_assistant_clip(t, 20) for t in tags[:6] if str(t).strip()))
+        desc = _assistant_clip(active.get("desc"), 200)
+        if desc:
+            lines.append("- 描述：%s" % desc)
+        fields = active.get("fields")
+        if isinstance(fields, list) and fields:
+            lines.append("- 可填参数：")
+            for field in fields[:20]:
+                if not isinstance(field, dict):
+                    continue
+                label = _assistant_clip(field.get("label") or field.get("name"), 40)
+                ftype = _assistant_clip(field.get("type"), 30)
+                options = _assistant_clip(field.get("options"), 120)
+                suffix = "，候选：%s" % options if options else ""
+                lines.append("  - %s（%s%s）" % (label, ftype or "参数", suffix))
+    tools = context.get("tools")
+    if isinstance(tools, list) and tools:
+        lines.extend(["", "工具清单（名称｜标签｜描述）："])
+        for tool in tools[:ASSISTANT_MAX_CONTEXT_TOOLS]:
+            if not isinstance(tool, dict):
+                continue
+            name = _assistant_clip(tool.get("name"), 80)
+            if not name:
+                continue
+            tags = tool.get("tags")
+            tag_text = "、".join(_assistant_clip(t, 20) for t in tags[:5] if str(t).strip()) if isinstance(tags, list) else ""
+            desc = _assistant_clip(tool.get("desc"), 160)
+            lines.append("- %s｜%s｜%s" % (name, tag_text or "未分类", desc or "无描述"))
+    return "\n".join(lines)
+
+def _assistant_history_messages(conversation, limit=20, max_chars=16000):
+    result = []
+    total = 0
+    for message in reversed(conversation.get("messages") or []):
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = str(message.get("content") or "").strip()
+        if role not in ("user", "assistant") or not content:
+            continue
+        if len(result) >= limit or total + len(content) > max_chars:
+            break
+        result.append({"role": role, "content": content})
+        total += len(content)
+    result.reverse()
+    return result
 
 def _download_dir():
     """下载目录；路径不可用时回退到用户数据目录下的 download，避免保存结果直接失败。"""
@@ -710,6 +1037,10 @@ class _BodyError(Exception):
         self.msg = msg
 
 
+class _ClientGone(Exception):
+    """浏览器已断开 SSE 连接。"""
+
+
 STATIC_TOP_DIRS = ("css/", "js/", "ICO/")
 
 
@@ -778,6 +1109,20 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         if parsed.path == "/appinfo":
             self._handle_appinfo()
+        elif parsed.path == "/assistant/config":
+            if self._check_local_action():
+                self._send_json(200, _assistant_public_config())
+        elif parsed.path == "/assistant/conversations":
+            if self._check_local_action():
+                self._send_json(200, {"ok": True, "conversations": _assistant_list_conversations()})
+        elif parsed.path.startswith("/assistant/conversations/"):
+            if self._check_local_action():
+                conversation_id = unquote(parsed.path.rsplit("/", 1)[-1])
+                conversation = _assistant_get_conversation(conversation_id)
+                if conversation is None:
+                    self._send_json(404, {"ok": False, "error": "会话不存在"})
+                else:
+                    self._send_json(200, {"ok": True, "conversation": conversation})
         elif parsed.path == "/tools-index":
             self._send_json(200, _tools_index())
         elif parsed.path == "/update/progress":
@@ -812,7 +1157,13 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         parsed = urlparse(self.path)
         self._responded = False
         try:
-            if parsed.path == "/save-cover":
+            if parsed.path == "/assistant/config":
+                self._handle_assistant_config()
+            elif parsed.path == "/assistant/conversations":
+                self._handle_assistant_create_conversation()
+            elif parsed.path == "/assistant/chat":
+                self._handle_assistant_chat()
+            elif parsed.path == "/save-cover":
                 self._handle_save_cover(parse_qs(parsed.query))
             elif parsed.path == "/rename-cover":
                 self._handle_rename_cover()
@@ -850,6 +1201,166 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         except _BodyError as e:
             if not self._responded:
                 self._send_json(e.code, {"ok": False, "error": e.msg})
+        except _ClientGone:
+            return
+
+    def do_DELETE(self):
+        if not self._check_host() or not self._check_local_action():
+            return
+        parsed = urlparse(self.path)
+        self._responded = False
+        if parsed.path == "/assistant/conversations":
+            count = _assistant_clear_conversations()
+            self._send_json(200, {"ok": True, "count": count})
+        elif parsed.path.startswith("/assistant/conversations/"):
+            conversation_id = unquote(parsed.path.rsplit("/", 1)[-1])
+            ok = _assistant_delete_conversation(conversation_id)
+            self._send_json(200 if ok else 404, {"ok": ok})
+        else:
+            self._send_json(404, {"ok": False, "error": "unknown endpoint"})
+
+    def _handle_assistant_config(self):
+        try:
+            payload = self._read_json_body()
+            result = _assistant_update_config(payload)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(200, result)
+
+    def _handle_assistant_create_conversation(self):
+        payload = self._read_json_body()
+        conversation = _assistant_create_conversation(str(payload.get("title") or ""))
+        self._send_json(200, {"ok": True, "conversation": conversation})
+
+    def _assistant_sse(self, payload):
+        """向浏览器写一条 SSE 事件；客户端断开时抛出 _ClientGone。"""
+        try:
+            body = ("data: " + json.dumps(payload, ensure_ascii=False) + "\n\n").encode("utf-8")
+            self.wfile.write(body)
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            raise _ClientGone() from exc
+
+    def _handle_assistant_chat(self):
+        body = self._read_json_body()
+        message = str(body.get("message") or "").strip()
+        if not message:
+            self._send_json(400, {"ok": False, "error": "消息不能为空"})
+            return
+        if len(message) > ASSISTANT_MAX_CONTENT:
+            self._send_json(400, {"ok": False, "error": "消息过长，请控制在 %d 字以内" % ASSISTANT_MAX_CONTENT})
+            return
+        config = _assistant_config()
+        if not config["api_key"]:
+            self._send_json(400, {"ok": False, "error": "请先在助手设置中填写大模型 API Key"})
+            return
+        conversation_id = str(body.get("conversation_id") or "").strip()
+        conversation = _assistant_get_conversation(conversation_id) if conversation_id else None
+        if conversation is None:
+            conversation = _assistant_create_conversation()
+            conversation_id = conversation["id"]
+        history = _assistant_history_messages(conversation)
+        try:
+            _assistant_append_message(conversation_id, "user", message)
+        except (LookupError, ValueError) as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
+
+        messages = [{"role": "system", "content": _assistant_system_prompt(body.get("context"))}]
+        messages.extend(history)
+        messages.append({"role": "user", "content": message})
+        payload = {
+            "model": config["model"],
+            "messages": messages,
+            "stream": True,
+            "temperature": 0.7,
+        }
+        base_lower = config["base_url"].lower()
+        if "deepseek" in base_lower:
+            payload["thinking"] = {"type": "disabled"}
+        if "runninghub" in base_lower and "deepseek" in config["model"].lower():
+            # RunningHub 托管的 DeepSeek：关闭思考模式，首字更快
+            payload["reasoning_effort"] = "none"
+        request = urllib.request.Request(
+            _assistant_chat_url(config["base_url"]),
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+                "Authorization": "Bearer " + config["api_key"],
+            },
+        )
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        super().end_headers()
+        self._responded = True
+        self._assistant_sse({"type": "meta", "conversation_id": conversation_id})
+        answer = ""
+        completed = False
+        response = None
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            response = opener.open(request, timeout=120)
+            try:
+                for raw_line in response:
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        completed = True
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    choices = chunk.get("choices") if isinstance(chunk, dict) else None
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    choice = choices[0] if isinstance(choices[0], dict) else {}
+                    delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                    piece = delta.get("content")
+                    if piece is None:
+                        msg = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                        piece = msg.get("content")
+                    if not piece:
+                        continue
+                    answer += str(piece)
+                    self._assistant_sse({"type": "delta", "text": str(piece)})
+            finally:
+                response.close()
+            completed = True
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:500]
+            self._assistant_sse({"type": "error", "error": _assistant_llm_error(exc.code, detail)})
+        except _ClientGone:
+            return
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = getattr(exc, "reason", exc)
+            self._assistant_sse({"type": "error", "error": "无法连接大模型接口：%s" % reason})
+        except Exception as exc:
+            self._assistant_sse({"type": "error", "error": "助手请求失败：%s" % (str(exc) or exc.__class__.__name__)})
+
+        if completed and answer.strip():
+            try:
+                _assistant_append_message(conversation_id, "assistant", answer)
+            except (LookupError, ValueError):
+                pass
+            try:
+                self._assistant_sse({"type": "done", "conversation_id": conversation_id})
+            except _ClientGone:
+                return
+        elif completed:
+            try:
+                self._assistant_sse({"type": "error", "error": "模型没有返回内容，请重试或更换模型"})
+            except _ClientGone:
+                return
 
     def _handle_open_url(self, qs):
         """外部链接交给系统默认浏览器打开：应用窗口无地址栏，不能在窗口内跳走。"""

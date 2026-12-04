@@ -6,6 +6,7 @@
 <title>RunningHub AI设计师工具箱</title>
 <link rel="icon" href="ICO/RAPI.ico">
 <link rel="stylesheet" href="css/style.css">
+<link rel="stylesheet" href="css/assistant.css">
 </head>
 <body>
 
@@ -614,6 +615,70 @@
     <div class="guide-callout-text" id="guideShotText"></div>
     <div class="guide-actions">
       <button class="btn" id="guideShotNext">下一步</button>
+    </div>
+  </div>
+</div>
+
+<!-- 智能助手：悬浮入口 + 右侧抽屉 + 设置弹窗 -->
+<button class="asst-fab" id="asstFab" type="button" title="打开智能助手">🤖<span>智能助手</span></button>
+<aside class="asst-drawer" id="asstDrawer" aria-hidden="true">
+  <div class="asst-head">
+    <div class="asst-head-main">
+      <span class="asst-eyebrow">AI CREATIVE PARTNER</span>
+      <h3>工具箱助手</h3>
+    </div>
+    <div class="asst-head-actions">
+      <button class="asst-icon-btn" id="asstHistoryToggle" type="button" title="展开/收起历史对话">☰</button>
+      <button class="asst-icon-btn" id="asstSettingsBtn" type="button" title="助手设置">⚙</button>
+      <button class="asst-icon-btn" id="asstCloseBtn" type="button" title="关闭">✕</button>
+    </div>
+  </div>
+  <div class="asst-body">
+    <section class="asst-history" id="asstHistory">
+      <div class="asst-history-head">
+        <span>历史对话</span>
+        <button id="asstClearAll" type="button">清空</button>
+      </div>
+      <div class="asst-history-list" id="asstHistoryList"></div>
+      <button class="asst-new-chat" id="asstNewChat" type="button">＋ 新对话</button>
+    </section>
+    <section class="asst-chat">
+      <div class="asst-messages" id="asstMessages" aria-live="polite"></div>
+      <div class="asst-error" id="asstError" role="alert" style="display:none"></div>
+      <form class="asst-composer" id="asstForm">
+        <textarea id="asstInput" rows="3" maxlength="20000" placeholder="问我怎么选工具、写提示词、配置参数…"></textarea>
+        <div class="asst-composer-foot">
+          <span class="asst-note">仅本地保存会话 · 不会自动执行生成</span>
+          <button type="submit" class="asst-send" id="asstSend" title="发送（Enter）">➤</button>
+        </div>
+      </form>
+    </section>
+  </div>
+</aside>
+
+<div class="modal-mask" id="asstSettingsModal">
+  <div class="modal" style="width:520px">
+    <h3>⚙ 助手设置</h3>
+    <div class="modal-sub">使用 OpenAI 兼容接口。Key 仅保存在本机数据目录，不会上传到其他位置。</div>
+    <div class="field">
+      <label>接口地址</label>
+      <input type="text" id="asstBaseUrl" placeholder="https://llm.runninghub.cn/v1" autocomplete="off">
+    </div>
+    <div class="field">
+      <label>模型</label>
+      <input type="text" id="asstModel" placeholder="deepseek/deepseek-v4.1-flash" autocomplete="off">
+    </div>
+    <div class="field">
+      <label>API Key（留空则保持原值）</label>
+      <input type="password" id="asstApiKey" placeholder="粘贴你的大模型 API Key" autocomplete="new-password">
+    </div>
+    <div class="security-note" id="asstKeyHint"></div>
+    <div class="modal-actions">
+      <button class="btn danger" id="asstClearKeyBtn" type="button">清除 Key</button>
+      <div class="right">
+        <button class="btn ghost" data-close="asstSettingsModal" type="button">取消</button>
+        <button class="btn" id="asstSaveSettings" type="button">保存</button>
+      </div>
     </div>
   </div>
 </div>

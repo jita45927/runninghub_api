@@ -11,6 +11,7 @@ import { appPanel, refreshKeyBtn } from "./ui/panels.js";
 import { scanToolsDir, loadToolsFromDir, toolsDirGranted, resetToolsCache, persistTool, resetSysTools } from "./tools.js";
 import { initUpdate } from "./update.js";
 import { initAnnouncement } from "./announcement.js";
+import { initAssistant } from "./assistant.js";
 import { runActiveTool, queueActiveTool, cancelCurrentRun, clearQueuedRuns, restoreResultsSession, resumePendingTask } from "./runner.js";
 import { localFetch, setLocalToken } from "./api.js";
 
@@ -565,6 +566,7 @@ initExternalLinks();
 const toolsReady = initToolsDirState();
 initUpdate();
 initAnnouncement();
+initAssistant();
 refreshKeyBtn();
 initPromptWeight();
 renderAll();
